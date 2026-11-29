@@ -1,193 +1,404 @@
-//! Read-only MCP tools backed by the same per-network REST API as the explorer.
+//! MCP tools backed by the same per-network REST API as the explorer.
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::ConnectInfo,
     http::{header, request::Parts},
     Router,
 };
+use ckbadger_api::cycles::CYCLES_RESULT_WAIT_TIMEOUT;
+use ckbadger_api::routes::{self, Arguments, Exposure, Operation};
 use reqwest::{Client, Url};
 use rmcp::{
-    handler::server::tool::Extension,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
-    schemars, tool, tool_handler, tool_router,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
+    },
+    service::{RequestContext, RoleServer},
     transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
     },
     ErrorData, ServerHandler,
 };
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const CALCULATION_REQUEST_TIMEOUT: Duration =
+    Duration::from_secs(CYCLES_RESULT_WAIT_TIMEOUT.as_secs() + 5);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const LARGE_RESPONSE_BYTES: usize = 8 * MAX_RESPONSE_BYTES;
+const MAX_ERROR_BYTES: usize = 4096;
 const MAX_OUTPUT_INDEX: u16 = i16::MAX as u16;
 
-#[derive(Clone, Copy, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum Network {
-    Mainnet,
-    Testnet,
+struct Endpoint {
+    tool: Tool,
+    path: &'static str,
+    method: reqwest::Method,
+    expects_body: bool,
+    request_timeout: Duration,
+    response_limit: usize,
+    legacy: Option<&'static str>,
 }
 
-impl Network {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Mainnet => "mainnet",
-            Self::Testnet => "testnet",
+fn catalog() -> Result<BTreeMap<String, Endpoint>> {
+    let mut catalog = BTreeMap::new();
+    for route in routes::operations() {
+        let exports = match &route.policy {
+            Exposure::Read(args) | Exposure::LargeRead(args) => [Some((None, None, args)), None],
+            Exposure::Legacy(name, args) => [Some((Some(*name), None, args)), None],
+            Exposure::LegacyProjection(name, args) => {
+                [Some((Some(*name), None, args)), Some((None, None, args))]
+            }
+            Exposure::Calculation(description, args) => {
+                [Some((None, Some(*description), args)), None]
+            }
+            Exposure::RestOnly(_) => continue,
+        };
+        for (legacy, calculation, args) in exports.into_iter().flatten() {
+            let endpoint = describe_endpoint(&route, legacy, calculation, args)?;
+            let name = endpoint.tool.name.to_string();
+            if catalog.insert(name.clone(), endpoint).is_some() {
+                bail!("duplicate MCP tool {name}");
+            }
+        }
+    }
+    Ok(catalog)
+}
+
+fn describe_endpoint(
+    route: &Operation,
+    legacy: Option<&'static str>,
+    calculation: Option<&'static str>,
+    Arguments { path, query, body }: &Arguments,
+) -> Result<Endpoint> {
+    let module = route
+        .module
+        .rsplit("::")
+        .next()
+        .context("missing route module")?;
+    let name = legacy
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{module}_{}", route.handler));
+    let description = match (legacy, calculation) {
+        (Some("get_transaction"), _) => "Read CKB transaction details by hash.".into(),
+        (Some("get_cell"), _) => {
+            "Read a live or spent CKB Cell by transaction hash and output index.".into()
+        }
+        (Some("get_sync_status"), _) => {
+            "Read CKBadger's latest indexed block and sync status.".into()
+        }
+        (_, Some(description)) => description.to_owned(),
+        _ => format!(
+            "{} ({} /api/v1{}).",
+            route.handler.replace('_', " "),
+            route.method.to_ascii_uppercase(),
+            route.path
+        ),
+    };
+    let method = match route.method {
+        "get" => reqwest::Method::GET,
+        "post" => reqwest::Method::POST,
+        _ => bail!("unsupported MCP method for {}", route.path),
+    };
+    let mut properties = Map::from_iter([(
+        "network".into(),
+        json!({
+            "type": "string", "enum": ["mainnet", "testnet"]
+        }),
+    )]);
+    let mut required = vec!["network".to_string()];
+    let params = route
+        .path
+        .split('/')
+        .filter_map(path_parameter)
+        .collect::<Vec<_>>();
+    if !params.is_empty() {
+        let path = path
+            .as_ref()
+            .context("missing typed path extractor for MCP operation")?;
+        let schemas = if params.len() == 1 {
+            vec![path.clone()]
+        } else {
+            path["prefixItems"]
+                .as_array()
+                .cloned()
+                .with_context(|| format!("expected tuple path extractor for {}", route.path))?
+        };
+        if schemas.len() != params.len() {
+            bail!(
+                "path parameter count does not match extractor for {}",
+                route.path
+            );
+        }
+        for (param, mut schema) in params.into_iter().zip(schemas) {
+            let param = argument_name(legacy, param);
+            if legacy.is_some() && param == "tx_hash" {
+                schema["pattern"] = json!("^0x[0-9a-fA-F]{64}$");
+            }
+            if legacy == Some("get_cell") && param == "output_index" {
+                schema = json!({"type":"integer","minimum":0,"maximum":MAX_OUTPUT_INDEX});
+            }
+            required.push(param.into());
+            if properties.insert(param.into(), schema).is_some() {
+                bail!("duplicate argument {param} in {}", route.path);
+            }
+        }
+    }
+    if let Some(query) = query {
+        if query["required"]
+            .as_array()
+            .is_some_and(|fields| !fields.is_empty())
+        {
+            required.push("query".into());
+        }
+        properties.insert("query".into(), query.clone());
+    }
+    let expects_body = body.is_some();
+    if let Some(body) = body {
+        required.push("body".into());
+        properties.insert("body".into(), body.clone());
+    }
+    let schema = Map::from_iter([
+        ("type".into(), json!("object")),
+        ("properties".into(), json!(properties)),
+        ("required".into(), json!(required)),
+        ("additionalProperties".into(), json!(legacy.is_some())),
+    ]);
+    let read_only = calculation.is_none();
+    let tool =
+        Tool::new(name.clone(), description, schema).with_annotations(ToolAnnotations::from_raw(
+            None,
+            Some(read_only),
+            Some(false),
+            Some(read_only),
+            Some(true),
+        ));
+    Ok(Endpoint {
+        tool,
+        path: route.path,
+        method,
+        expects_body,
+        response_limit: if matches!(route.policy, Exposure::LargeRead(_)) {
+            LARGE_RESPONSE_BYTES
+        } else {
+            MAX_RESPONSE_BYTES
+        },
+        request_timeout: if read_only {
+            DEFAULT_REQUEST_TIMEOUT
+        } else {
+            CALCULATION_REQUEST_TIMEOUT
+        },
+        legacy,
+    })
+}
+
+fn path_parameter(segment: &str) -> Option<&str> {
+    segment.strip_prefix('{')?.strip_suffix('}')
+}
+
+fn argument_name<'a>(legacy: Option<&str>, path_name: &'a str) -> &'a str {
+    if legacy == Some("get_transaction") && path_name == "hash" {
+        "tx_hash"
+    } else {
+        path_name
+    }
+}
+
+fn invalid(message: impl Into<std::borrow::Cow<'static, str>>) -> ErrorData {
+    ErrorData::invalid_params(message, None)
+}
+
+fn scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+impl Endpoint {
+    fn url(&self, mut base: Url, arguments: &Map<String, Value>) -> Result<Url, ErrorData> {
+        let properties = self
+            .tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("tools always have an object schema");
+        for key in arguments.keys() {
+            if self.legacy.is_none() && !properties.contains_key(key) {
+                return Err(invalid(format!("unknown argument: {key}")));
+            }
+        }
+        {
+            let mut segments = base
+                .path_segments_mut()
+                .expect("HTTP is a hierarchical URL");
+            segments.pop_if_empty();
+            for segment in self.path.trim_start_matches('/').split('/') {
+                match path_parameter(segment) {
+                    None => {
+                        segments.push(segment);
+                    }
+                    Some(param) => {
+                        let name = argument_name(self.legacy, param);
+                        let value = arguments
+                            .get(name)
+                            .ok_or_else(|| invalid(format!("missing {name}")))?;
+                        let value = if self.legacy.is_some() && name == "tx_hash" {
+                            normalize_hash(
+                                value
+                                    .as_str()
+                                    .ok_or_else(|| invalid("tx_hash must be a string"))?,
+                            )?
+                        } else if self.legacy == Some("get_cell") && name == "output_index" {
+                            value
+                                .as_u64()
+                                .filter(|n| *n <= u64::from(MAX_OUTPUT_INDEX))
+                                .ok_or_else(|| invalid("output_index must be 0–32767"))?
+                                .to_string()
+                        } else {
+                            scalar(value)
+                                .filter(|v| !matches!(v.as_str(), "" | "." | ".."))
+                                .ok_or_else(|| invalid(format!("invalid path argument: {name}")))?
+                        };
+                        segments.push(&value);
+                    }
+                }
+            }
+        }
+        let query = arguments
+            .get("query")
+            .filter(|_| properties.contains_key("query"))
+            .map(|query| {
+                query
+                    .as_object()
+                    .ok_or_else(|| invalid("query must be an object"))
+            })
+            .transpose()?;
+        if let Some(required) = self
+            .tool
+            .input_schema
+            .get("properties")
+            .and_then(|p| p["query"]["required"].as_array())
+        {
+            let fields = query.ok_or_else(|| invalid("missing query"))?;
+            for field in required.iter().filter_map(Value::as_str) {
+                if fields.get(field).is_none_or(Value::is_null) {
+                    return Err(invalid(format!("missing query.{field}")));
+                }
+            }
+        }
+        if let Some(fields) = query {
+            for (key, val) in fields {
+                if val.is_null() {
+                    continue;
+                }
+                let val =
+                    scalar(val).ok_or_else(|| invalid(format!("invalid query argument: {key}")))?;
+                base.query_pairs_mut().append_pair(key, &val);
+            }
+        }
+        Ok(base)
+    }
+
+    fn body<'a>(&self, arguments: &'a Map<String, Value>) -> Result<Option<&'a Value>, ErrorData> {
+        if self.expects_body {
+            let body = arguments
+                .get("body")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| invalid("body must be an object"))?;
+            Ok(Some(body))
+        } else {
+            Ok(None)
         }
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-struct TxArgs {
-    network: Network,
-    /// Transaction hash: 0x followed by 64 hexadecimal characters.
-    tx_hash: String,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct CellArgs {
-    network: Network,
-    /// Transaction hash: 0x followed by 64 hexadecimal characters.
-    tx_hash: String,
-    /// Decimal output index (0–32767).
-    output_index: u16,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct SyncArgs {
-    network: Network,
-}
-
 #[derive(Clone)]
 struct Explorer {
-    routes: ToolRouter<Self>,
+    endpoints: Arc<BTreeMap<String, Endpoint>>,
     client: Client,
     origins: Arc<HashMap<&'static str, Url>>,
     version: String,
 }
 
-#[tool_router(router = routes)]
-impl Explorer {
-    #[tool(
-        description = "Read CKB transaction details by hash.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = true
-        )
-    )]
-    async fn get_transaction(
-        &self,
-        Parameters(args): Parameters<TxArgs>,
-        Extension(parts): Extension<Parts>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let hash = normalize_hash(&args.tx_hash)?;
-        self.get(
-            args.network,
-            &format!("transactions/{hash}/detail"),
-            false,
-            &parts,
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Read a live or spent CKB Cell by transaction hash and output index.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = true
-        )
-    )]
-    async fn get_cell(
-        &self,
-        Parameters(args): Parameters<CellArgs>,
-        Extension(parts): Extension<Parts>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let hash = normalize_hash(&args.tx_hash)?;
-        if args.output_index > MAX_OUTPUT_INDEX {
-            return Err(ErrorData::invalid_params(
-                "output_index must be 0–32767",
-                None,
-            ));
-        }
-        self.get(
-            args.network,
-            &format!("cells/{hash}/{}", args.output_index),
-            false,
-            &parts,
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Read CKBadger's latest indexed block and sync status.",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = true
-        )
-    )]
-    async fn get_sync_status(
-        &self,
-        Parameters(args): Parameters<SyncArgs>,
-        Extension(parts): Extension<Parts>,
-    ) -> Result<CallToolResult, ErrorData> {
-        self.get(args.network, "statistics/network", true, &parts)
-            .await
-    }
-}
-
-#[tool_handler(router = self.routes)]
 impl ServerHandler for Explorer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("ckbadger", self.version.clone()))
     }
-}
 
-impl Explorer {
-    async fn get(
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.endpoints
+            .get(name)
+            .map(|endpoint| endpoint.tool.clone())
+    }
+
+    async fn list_tools(
         &self,
-        network: Network,
-        path: &str,
-        sync_only: bool,
-        parts: &Parts,
-    ) -> Result<CallToolResult, ErrorData> {
-        let Some(base) = self.origins.get(network.name()) else {
-            return Err(ErrorData::invalid_params("network is not configured", None));
-        };
-        let url = base
-            .join(path)
-            .expect("tool paths are relative to the API base");
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(
+            self.endpoints
+                .values()
+                .map(|endpoint| endpoint.tool.clone())
+                .collect(),
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let endpoint = self
+            .endpoints
+            .get(request.name.as_ref())
+            .ok_or_else(|| invalid("unknown tool"))?;
+        let args = request.arguments.unwrap_or_default();
+        let network = args
+            .get("network")
+            .and_then(Value::as_str)
+            .filter(|name| matches!(*name, "mainnet" | "testnet"))
+            .ok_or_else(|| invalid("network must be mainnet or testnet"))?;
+        let base = self
+            .origins
+            .get(network)
+            .ok_or_else(|| invalid("network is not configured"))?;
+        let url = endpoint.url(base.clone(), &args)?;
+        let body = endpoint.body(&args)?;
+        let parts = context
+            .extensions
+            .get::<Parts>()
+            .ok_or_else(|| ErrorData::internal_error("MCP request context unavailable", None))?;
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
         let client_ip = ckbadger_api::utils::resolve_client_ip(
             peer.map(|address| address.0.ip()),
             &parts.headers,
         )
         .ok_or_else(|| ErrorData::internal_error("MCP client address unavailable", None))?;
-        let result = match read_json(&self.client, url, client_ip).await {
-            Ok(data) if !sync_only => Ok(data),
+        let response = read_json(&self.client, endpoint, url, body, client_ip).await;
+        let response = match response {
+            Ok(data) if endpoint.legacy != Some("get_sync_status") => Ok(data),
             Ok(data) if data["latestBlock"].is_u64() && data["syncStatus"].is_object() => {
                 Ok(json!({ "latestBlock": data["latestBlock"], "syncStatus": data["syncStatus"] }))
             }
             Ok(_) => Err("CKBadger did not return a valid sync status".to_string()),
             Err(error) => Err(error),
         };
-        Ok(match result {
-            Ok(data) => CallToolResult::structured(data),
+        Ok(match response {
+            Ok(data) if data.is_object() => CallToolResult::structured(data),
+            Ok(data) => CallToolResult::structured(json!({"data": data})),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]),
-        })
+        }
+        .into())
     }
 }
 
@@ -204,44 +415,67 @@ fn normalize_hash(hash: &str) -> Result<String, ErrorData> {
     Ok(hash.to_ascii_lowercase())
 }
 
-async fn read_json(client: &Client, url: Url, client_ip: IpAddr) -> Result<Value, String> {
-    fn transport_error(error: reqwest::Error) -> String {
-        if error.is_timeout() {
-            "CKBadger API request timed out"
-        } else {
-            "CKBadger API request failed"
-        }
-        .to_string()
+fn transport_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "CKBadger API request timed out"
+    } else {
+        "CKBadger API request failed"
     }
+    .to_string()
+}
+
+async fn read_json(
+    client: &Client,
+    endpoint: &Endpoint,
+    url: Url,
+    body: Option<&Value>,
+    client_ip: IpAddr,
+) -> Result<Value, String> {
     let client_ip = client_ip.to_string();
-    let mut response = client
-        .get(url)
+    let request = client
+        .request(endpoint.method.clone(), url)
+        .timeout(endpoint.request_timeout)
         .header(header::ACCEPT, "application/json")
         .header("x-forwarded-for", &client_ip)
-        .header("x-real-ip", &client_ip)
-        .send()
-        .await
-        .map_err(transport_error)?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "CKBadger API returned HTTP {}",
-            response.status().as_u16()
-        ));
+        .header("x-real-ip", &client_ip);
+    let request = if let Some(body) = body {
+        request.json(body)
+    } else {
+        request
+    };
+    let response = request.send().await.map_err(transport_error)?;
+    let status = response.status();
+    if !status.is_success() {
+        let mut message = format!("CKBadger API returned HTTP {}", status.as_u16());
+        if endpoint.legacy.is_none() && status == reqwest::StatusCode::BAD_REQUEST {
+            if let Ok(body) = bounded_json(response, MAX_ERROR_BYTES).await {
+                if body["error"] == "bad_request" {
+                    if let Some(detail) = body["message"].as_str().filter(|s| s.len() <= 512) {
+                        message.push_str(": ");
+                        message.push_str(detail);
+                    }
+                }
+            }
+        }
+        return Err(message);
     }
-    if response.content_length().unwrap_or(0) > MAX_RESPONSE_BYTES as u64 {
-        return Err("CKBadger API response exceeds 1 MiB".into());
+    bounded_json(response, endpoint.response_limit).await
+}
+
+async fn bounded_json(mut response: reqwest::Response, limit: usize) -> Result<Value, String> {
+    let oversize = || format!("CKBadger API response exceeds {limit} bytes");
+    if response.content_length().unwrap_or(0) > limit as u64 {
+        return Err(oversize());
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-        if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(body.len()) {
-            return Err("CKBadger API response exceeds 1 MiB".into());
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(oversize());
         }
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice::<Value>(&body)
-        .ok()
-        .filter(Value::is_object)
-        .ok_or_else(|| "CKBadger API did not return a JSON object".into())
+        .map_err(|_| "CKBadger API did not return valid JSON".into())
 }
 
 pub fn router<'a>(
@@ -269,11 +503,10 @@ pub fn router<'a>(
         }
     }
     let adapter = Explorer {
-        routes: Explorer::routes(),
+        endpoints: Arc::new(catalog()?),
         client: Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
             .build()?,
         origins: Arc::new(origins),
         version: version.to_string(),
@@ -299,7 +532,7 @@ mod tests {
     use axum::{
         extract::Path,
         http::{HeaderMap, StatusCode},
-        routing::get,
+        routing::{get, post},
         Json,
     };
     use ckbadger_api::entry::{build_frontend_router, FrontendNetwork, FrontendServiceConfig};
@@ -339,6 +572,35 @@ mod tests {
             .route("/api/v1/transactions/{hash}/detail", get(|Path(hash): Path<String>, headers: HeaderMap| async move {
                 Json(json!({"hash": hash, "clientIp": headers["x-forwarded-for"].to_str().unwrap()}))
             }))
+            .route("/api/v1/blocks", get(|axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+                Json(json!([query]))
+            }))
+            .route("/api/v1/search", get(|axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+                match query.get("q").map(String::as_str) {
+                    Some("invalid") => (StatusCode::BAD_REQUEST, Json(json!({"error":"bad_request","message":"Search term is invalid"}))),
+                    Some("large") => (StatusCode::OK, Json(json!({"data":"x".repeat(MAX_RESPONSE_BYTES)}))),
+                    _ => (StatusCode::OK, Json(json!(query))),
+                }
+            }))
+            .route("/api/v1/charts/most-utilized-scripts", get(|| async {
+                Json(json!({"data": "x".repeat(MAX_RESPONSE_BYTES)}))
+            }))
+            .route("/api/v1/transactions/{hash}/cell-deps", get(|Path(hash): Path<String>| async move {
+                Json(json!({"hash": hash}))
+            }))
+            .route("/api/v1/transactions/{hash}/calculate-cycles", post(|Path(hash): Path<String>| async move {
+                tokio::time::sleep(CYCLES_RESULT_WAIT_TIMEOUT).await;
+                Json(json!({"hash": hash, "status": "calculating", "cycles": null, "error": null}))
+            }))
+            .route("/api/v1/transactions/{hash}/cycles", get(|Path(hash): Path<String>| async move {
+                Json(json!({"hash": hash, "status": "done", "cycles": 123}))
+            }))
+            .route("/api/v1/blocks/{id}/fee-stats", get(|Path(id): Path<String>| async move {
+                Json(json!({"block": id, "totalCycles": 456}))
+            }))
+            .route("/api/v1/scripts/lookup", post(|Json(body): Json<Value>| async move {
+                Json(body)
+            }))
             .route("/api/v1/statistics/network", get(|| async {
                 Json(json!({"latestBlock": 123, "syncStatus": {"isSyncing": true}, "unused": true}))
             }))
@@ -376,7 +638,7 @@ mod tests {
         let (port, mcp_task) = spawn(router).await;
         let client = Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(5))
+            .timeout(CALCULATION_REQUEST_TIMEOUT + Duration::from_secs(3))
             .build()
             .unwrap();
         let rest: Value = client
@@ -420,10 +682,46 @@ mod tests {
             .await
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
-        assert!(tools
-            .iter()
-            .all(|tool| tool["annotations"]["readOnlyHint"] == true));
+        assert_eq!(
+            tools.len(),
+            routes::operations()
+                .iter()
+                .map(|route| match route.policy {
+                    Exposure::RestOnly(_) => 0,
+                    Exposure::LegacyProjection(..) => 2,
+                    _ => 1,
+                })
+                .sum::<usize>()
+        );
+        let calculations = [
+            "transactions_trigger_cycles_calculation",
+            "transactions_get_cycles_status",
+            "blocks_get_block_fee_stats",
+        ];
+        for item in tools {
+            let is_calculation = calculations.contains(&item["name"].as_str().unwrap());
+            assert_eq!(item["annotations"]["readOnlyHint"], !is_calculation);
+            if is_calculation {
+                assert_eq!(item["annotations"]["destructiveHint"], false);
+                assert!(item["description"].as_str().unwrap().contains("enqueue"));
+            }
+        }
+
+        let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name);
+        assert_eq!(
+            tool("blocks_list_blocks").unwrap()["inputSchema"]["properties"]["query"]["properties"]
+                ["limit"]["type"],
+            "integer"
+        );
+        assert!(tool("transactions_get_cell_deps").is_some());
+        assert!(tool("scripts_lookup_scripts").is_some());
+        assert!(tool("verify_export_entity_statistics").is_some());
+        for name in calculations {
+            assert!(tool(name).is_some(), "{name}");
+        }
+        for excluded in ["spore_serve_media", "spore_render_spore_svg"] {
+            assert!(tool(excluded).is_none());
+        }
 
         let call = |name: &str, args: Value| {
             let request = req().header("X-Forwarded-For", "203.0.113.7").header("MCP-Protocol-Version", version).json(&json!({
@@ -434,7 +732,7 @@ mod tests {
         let hash = format!("0x{}", "ab".repeat(32));
         let tx = call(
             "get_transaction",
-            json!({"network": "testnet", "tx_hash": hash}),
+            json!({"network": "testnet", "tx_hash": hash, "query": "ignored-legacy-extra"}),
         )
         .await;
         assert_eq!(tx["result"]["structuredContent"]["hash"], hash);
@@ -447,6 +745,108 @@ mod tests {
             status["result"]["structuredContent"],
             json!({"latestBlock": 123, "syncStatus": {"isSyncing": true}})
         );
+        let network_stats =
+            call("statistics_get_network_stats", json!({"network":"testnet"})).await;
+        assert_eq!(
+            network_stats["result"]["structuredContent"],
+            json!({"latestBlock": 123, "syncStatus": {"isSyncing": true}, "unused": true})
+        );
+        let page = call(
+            "blocks_list_blocks",
+            json!({"network":"testnet","query":{"limit":7,"cursor":"a&b=c"}}),
+        )
+        .await;
+        assert_eq!(
+            page["result"]["structuredContent"]["data"][0],
+            json!({"limit":"7","cursor":"a&b=c"}),
+            "{page}"
+        );
+        for (arguments, error) in [
+            (json!({"network": "testnet"}), "missing query"),
+            (
+                json!({"network": "testnet", "query": {}}),
+                "missing query.q",
+            ),
+        ] {
+            let rejected = call("search_search", arguments).await;
+            assert_eq!(rejected["error"]["code"], -32602);
+            assert_eq!(rejected["error"]["message"], error);
+        }
+        let searched = call(
+            "search_search",
+            json!({"network": "testnet", "query": {"q": "A&B"}}),
+        )
+        .await;
+        assert_eq!(searched["result"]["structuredContent"]["q"], "A&B");
+        let rejected = call(
+            "search_search",
+            json!({"network":"testnet","query":{"q":"invalid"}}),
+        )
+        .await;
+        assert_eq!(
+            rejected["result"]["content"][0]["text"],
+            "CKBadger API returned HTTP 400: Search term is invalid"
+        );
+        let large = call(
+            "search_search",
+            json!({"network":"testnet","query":{"q":"large"}}),
+        )
+        .await;
+        assert_eq!(large["result"]["isError"], true);
+        let chart = call(
+            "statistics_get_most_utilized_scripts_chart",
+            json!({"network":"testnet"}),
+        )
+        .await;
+        assert_eq!(
+            chart["result"]["structuredContent"]["data"]
+                .as_str()
+                .unwrap()
+                .len(),
+            MAX_RESPONSE_BYTES
+        );
+        let deps = call(
+            "transactions_get_cell_deps",
+            json!({"network":"testnet","hash":hash}),
+        )
+        .await;
+        assert_eq!(deps["result"]["structuredContent"]["hash"], hash);
+        let post = call(
+            "scripts_lookup_scripts",
+            json!({"network":"testnet","body":{"codeHashes":[hash]}}),
+        )
+        .await;
+        assert_eq!(
+            post["result"]["structuredContent"]["codeHashes"],
+            json!([hash])
+        );
+        assert_eq!(
+            call(
+                "transactions_get_cell_deps",
+                json!({"network":"testnet","hash":".."})
+            )
+            .await["error"]["code"],
+            -32602
+        );
+        let tx_args = json!({"network":"testnet","hash":hash});
+        let queued = call("transactions_trigger_cycles_calculation", tx_args.clone()).await;
+        assert_eq!(
+            queued["result"]["structuredContent"],
+            json!({"hash": hash, "status": "calculating", "cycles": null, "error": null}),
+            "{queued}"
+        );
+        let cycles = call("transactions_get_cycles_status", tx_args).await;
+        assert_eq!(cycles["result"]["structuredContent"]["cycles"], 123);
+        let fees = call(
+            "blocks_get_block_fee_stats",
+            json!({"network":"testnet","id":"42"}),
+        )
+        .await;
+        assert_eq!(
+            fees["result"]["structuredContent"],
+            json!({"block": "42", "totalCycles": 456})
+        );
+
         let rejected = call("get_cell", args(32768)).await;
         assert_eq!(rejected["error"]["code"], -32602);
         let missing = call("get_cell", args(1)).await;

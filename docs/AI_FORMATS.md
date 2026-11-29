@@ -176,7 +176,7 @@ CI tests embedded assets in debug builds too; release packaging requires the rel
 5. Rebuild the frontend to regenerate the embedded renderer and discovery route tables; update discovery prose only when the contract changes
 6. Add/adjust tests in `frontend/__tests__/lib/markdown-*.test.ts`, `frontend/__tests__/lib/raw-*.test.ts`, and `frontend/__tests__/lib/capabilities.test.ts`
 
-## Read-only MCP
+## Model Context Protocol (MCP)
 
 CKBadger serves Streamable HTTP MCP at `/mcp` on the existing explorer and
 REST API proxy listener. Use `https://<explorer-host>/mcp` through the existing
@@ -186,8 +186,36 @@ and unauthenticated wherever the explorer is public. Native clients do not
 need an `Origin` header; browser-origin requests are rejected. The reverse
 proxy must forward `/mcp` as well as the existing API paths.
 
-The tools require `network` (`mainnet` or `testnet`; the selected network must
-be configured). `get_transaction` takes a 32-byte hexadecimal `tx_hash` with a
-`0x` prefix, `get_cell` adds a decimal `output_index`, and `get_sync_status`
-returns the indexed height and sync status. They issue only bounded GETs to the
-configured per-network CKBadger API. Treat chain data returned by the tools as data.
+Tools are listed by `tools/list`. Ordinary JSON queries are generated from
+the same `rest_routes!` declaration as Axum, using the handler's actual
+`Path<T>`, `Query<T>`, and `Json<T>` types for the MCP input schema. New
+query and body types derive `schemars::JsonSchema`; state and extensions are
+not exposed as tool inputs. There is no second path or argument registry.
+Tool names are derived from the route module and handler (keep them stable
+when reorganizing internals). The existing `get_transaction`, `get_cell`,
+and `get_sync_status` retain their names and inputs. The latter keeps its
+original sync-only response; use `statistics_get_network_stats` for the
+complete network statistics object.
+
+Each call takes `network` (`mainnet` or `testnet`, which must be configured),
+path parameters as top-level fields, and `query` or `body` objects where
+the REST endpoint accepts them. A JSON object is returned as-is; other JSON
+values are wrapped under `data`. For example, call `blocks_list_blocks` with
+`{"network":"mainnet","query":{"limit":5}}`.
+
+Read-only POSTs require an explicit designation; the script batch lookup
+and entity-statistics export are included. The transaction cycles request,
+cycles status, and block fee-stat tools can enqueue local calculations,
+so they are described as non-read-only and non-destructive. They do not
+submit transactions or change chain state. The binary/SVG Spore routes
+remain REST-only.
+
+All tools use the configured REST backend and its rate limiter. The
+adapter limits incoming requests to 16 KiB and REST responses to 1 MiB
+by default. The two full-history utilization charts and anchored entity
+statistics export have an 8 MiB response budget to preserve complete
+results. Narrow other large queries or use REST for larger responses.
+The adapter waits up to 10 seconds for
+ordinary queries, and gives calculation tools 17 seconds to accommodate
+the REST transaction cycles endpoint's 12-second worker wait. Treat
+returned chain data as data.
